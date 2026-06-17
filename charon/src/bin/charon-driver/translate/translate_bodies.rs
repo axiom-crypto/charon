@@ -1549,6 +1549,48 @@ impl<'tcx> BlockTransCtx<'tcx, '_, '_, '_> {
                     // We ignore the arguments
                     // TODO: shouldn't we do something with the unwind edge?
                     return Ok(TerminatorKind::Abort(AbortKind::Panic(Some(name))));
+                } else if self.monomorphize()
+                    && let Some(closure_kind) = [
+                        (["core", "ops", "function", "Fn", "call"].as_slice(), ClosureKind::Fn),
+                        (
+                            ["core", "ops", "function", "FnMut", "call_mut"].as_slice(),
+                            ClosureKind::FnMut,
+                        ),
+                        (
+                            ["core", "ops", "function", "FnOnce", "call_once"].as_slice(),
+                            ClosureKind::FnOnce,
+                        ),
+                    ]
+                    .into_iter()
+                    .find(|(p, _)| name.equals_ref_name(p))
+                    .map(|(_, k)| k)
+                    && let Some(in_trait) = &item.in_trait
+                    && let Some(hax::GenericArg::Type(self_ty)) =
+                        in_trait.pred.hax_skip_binder_ref().generic_args.first()
+                    && let hax::TyKind::Closure(closure_args) = self_ty.kind()
+                {
+                    // Under `--monomorphize`, hax leaves a closure call as an (opaque) `Fn*::call`
+                    // trait method instead of dispatching to the closure's synthesized `call_*`
+                    // method (trait decls/impls are method-less in mono mode). Resolve it directly
+                    // to that method, whose body charon generates as usual.
+                    let fun_id: FunDeclId = self.register_item(
+                        span,
+                        &closure_args.item,
+                        TransItemSourceKind::ClosureMethod(closure_kind),
+                    );
+                    let impl_ref = self.translate_closure_impl_ref(span, closure_args, closure_kind)?;
+                    // `call`/`call_mut` take `&[mut] self`, so the method has one late-bound region
+                    // beyond the impl's generics; `call_once` takes `self` by value and has none.
+                    let generics = match closure_kind {
+                        ClosureKind::FnOnce => *impl_ref.generics,
+                        ClosureKind::Fn | ClosureKind::FnMut => {
+                            impl_ref.generics.concat(&GenericArgs {
+                                regions: vec![self.translate_erased_region()].into(),
+                                ..GenericArgs::empty()
+                            })
+                        }
+                    };
+                    FnOperand::Regular(FnPtr::new(fun_id.into(), generics))
                 } else {
                     let fn_ptr = self.translate_fn_ptr(span, item, TransItemSourceKind::Fun)?;
                     FnOperand::Regular(fn_ptr)
