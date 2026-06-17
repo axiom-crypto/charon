@@ -1180,6 +1180,19 @@ impl<'tcx> BlockTransCtx<'tcx, '_, '_, '_> {
                     mir::AggregateKind::Closure(def_id, generics) => {
                         let args = hax::ClosureArgs::sfrom(&self.hax_state, *def_id, generics);
                         let tref = self.translate_closure_type_ref(span, &args)?;
+                        // Under `--monomorphize`, a closure that is only *passed* to a combinator
+                        // (e.g. `Iterator::map`) is never the target of a direct `Fn*::call`, so
+                        // its `call_*` method body would never be enqueued/translated. Enqueue it
+                        // here at construction (for the closure's own kind, i.e. its real body) so
+                        // a downstream model can refer to it.
+                        if self.monomorphize() {
+                            let kind = super::translate_closures::translate_closure_kind(&args.kind);
+                            let _: FunDeclId = self.register_item(
+                                span,
+                                &args.item,
+                                TransItemSourceKind::ClosureMethod(kind),
+                            );
+                        }
                         let akind = AggregateKind::Adt(tref, None, None);
                         Ok(Rvalue::Aggregate(akind, operands_t))
                     }
